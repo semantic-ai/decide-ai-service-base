@@ -3,7 +3,6 @@ import datetime
 import hashlib
 import json
 import os
-import re
 import time
 import uuid
 from pathlib import Path
@@ -11,15 +10,14 @@ from string import Template
 from threading import Lock
 from typing import Optional
 
-import yaml
 from escape_helpers import sparql_escape_string, sparql_escape_uri
 from fastapi import FastAPI
 from helpers import log, logger, query, update
 
-from .sparql_config import (BASE_AGENT_URI, BASE_CONFIG_URI, COMPOSE_FILE,
-                            COMPOSE_SERVICE, IGNORE_MOUNT_REGEX,
-                            GRAPHS, JOB_STATUSES,
-                            get_prefixes_for_query, prefixed_log)
+from .sparql_config import (BASE_AGENT_URI, BASE_CONFIG_URI, CONFIG_DIR,
+                            GRAPHS, JOB_STATUSES, get_config_env_vars,
+                            get_config_paths, get_prefixes_for_query,
+                            prefixed_log)
 from .task import Task
 
 app: FastAPI = getattr(builtins, "app", FastAPI())
@@ -27,6 +25,7 @@ app: FastAPI = getattr(builtins, "app", FastAPI())
 # should be fine as you should register agent_uris during startup
 app.state.agent_uris = {}
 app.state.config_uri = None
+app.state.build_uri = None
     
 def wait_for_triplestore():
     triplestore_live = False
@@ -201,16 +200,12 @@ def get_agent_uri(agent_suffix:str = ""):
         raise ValueError("Requested agent uri, but the agent was not registered. Call write_agent_info at startup.")
     return agent_uri
 
-def ensure_config_uri():
+def ensure_config_uri(build_uri: str):
     if app.state.config_uri:
         return app.state.config_uri
 
     config = fetch_config()
-    config_as_string = json.dumps(config, sort_keys=True, indent=2)
-    sha256 = hashlib.sha256()
-    sha256.update(config_as_string.encode())
-    
-    hashed_config = sha256.hexdigest()
+    hashed_config = get_config_hash(build_uri, config)
 
     existing_config_uri = get_existing_config_uri(hashed_config)
 
@@ -221,10 +216,18 @@ def ensure_config_uri():
     config_id = str(uuid.uuid4())
     config_uri = BASE_CONFIG_URI + config_id
 
-    store_config_uri(config_uri, config_id, config, hashed_config)
+    store_config_uri(config_uri, config_id, config, hashed_config, build_uri)
         
     app.state.config_uri = config_uri
     return config_uri
+
+def get_config_hash(build_uri: str, config: dict[str, str]) -> str:
+    """
+    Hash the config together with the build it belongs to, so identical config
+    in different builds results in a separate AgentConfig.
+    """
+    identity = json.dumps({"build": build_uri, "config": config}, sort_keys=True, indent=2)
+    return hashlib.sha256(identity.encode()).hexdigest()
 
 def get_existing_config_uri(hashed_config):
     q = Template(
@@ -242,7 +245,7 @@ def get_existing_config_uri(hashed_config):
     res = query(q, sudo=True)
     return res["results"]["bindings"][0]["agent_config"]["value"] if res["results"]["bindings"] else None
 
-def store_config_uri(config_uri, config_id, config, hashed_config):
+def store_config_uri(config_uri, config_id, config, hashed_config, build_uri):
     q = Template(
         get_prefixes_for_query("ext", "mu") +
         """
@@ -250,7 +253,8 @@ def store_config_uri(config_uri, config_id, config, hashed_config):
             GRAPH $graph {
                 $configuration_uri a ext:AgentConfig ;
                         mu:uuid $config_id ;
-                        ext:configHash $config_hash .
+                        ext:configHash $config_hash ;
+                        ext:hasBuild $build_uri .
             }
         }
         """
@@ -259,17 +263,15 @@ def store_config_uri(config_uri, config_id, config, hashed_config):
         configuration_uri=sparql_escape_uri(config_uri),
         config_id=sparql_escape_string(config_id),
         config_hash=sparql_escape_string(hashed_config),
+        build_uri=sparql_escape_uri(build_uri),
     )
 
-    for key,value in config["config"].items():
+    for key,value in config.items():
         store_config_part(config_uri, value, key)
-    
-    compose = json.dumps(config["compose"], sort_keys=True, indent=2)
-    store_config_part(config_uri, compose,"docker-compose.yml:service")
 
     update(q, sudo=True)
 
-def store_config_part(config_uri, config, path):
+def store_config_part(config_uri, config_text, path):
     part_id = str(uuid.uuid4())
     part_uri = BASE_CONFIG_URI + "part/" + part_id;
 
@@ -294,55 +296,38 @@ def store_config_part(config_uri, config, path):
         part_id=sparql_escape_string(part_id),
         configuration_uri=sparql_escape_uri(config_uri),
         config_path=sparql_escape_string(path),
-        config_as_string=sparql_escape_string(config),
+        config_as_string=sparql_escape_string(config_text),
     )
 
     update(q, sudo=True)
 
-def fetch_config():
+def fetch_config() -> dict[str, str]:
     """
-    Recursively concatenate the COMPOSE_FILE with the files in the /config directory with their file paths.
+    Collect the config of this service, mapping configPath to configText:
+    - the whitelisted environment variables (`CONFIG_ENV_VARS`), keyed by variable name
+    - the whitelisted files in `/config` (`CONFIG_PATHS`), keyed by their `/config` path
     """
-    compose = {}
-    try:
-        with open(COMPOSE_FILE) as compose_file:
-            raw_compose = yaml.safe_load(compose_file)
-            compose = raw_compose["services"][COMPOSE_SERVICE]
-    except:
-        raise ValueError(f"Could not find valid compose file at {COMPOSE_FILE} with service {COMPOSE_SERVICE}. A compose file with a service is necessary to find the image version and configuration of the ai system used")
+    config = {name: os.environ[name] for name in get_config_env_vars() if name in os.environ}
 
-    mounts = {}
-    for volume in compose.get('volumes', []):
-        mount_point = volume.split(":")[1]
-        
-        if mount_point == COMPOSE_FILE or re.search(IGNORE_MOUNT_REGEX, mount_point):
-            # safety: ignore /app and /data 
-            # also ignore compose file, we only need the service part of it
-            continue
+    for config_path in get_config_paths():
+        file_path = Path(CONFIG_DIR) / config_path
+        with open(file_path, "r", encoding="utf-8") as f:
+            config[str(file_path)] = f.read()
 
-        if Path(mount_point).is_file():
-            track_file_content(mounts, mount_point)
-        else:
-            for root, _, files in os.walk(mount_point):
-                for file in files:
-                    track_file_content(mounts, file, root)
+    return config
 
-    return {"compose": compose, "config": mounts}
+def write_agent_info(service_base: str, agent_suffix_or_subcomponent:str = "", build_uri: str = ""):
+    # no config uri without a build uri, that call would duplicate a config written for another build
+    if not build_uri:
+        raise ValueError("Requested agent info, but no build_uri was given. A build uri is necessary to track the version of the ai component used.")
 
-def track_file_content(mounts, file, root="/"):
-    file_path = Path(root) / file
-    absolute_path = str(file_path)
+    # the config is shared for the whole service run, so all agents must belong to the same build
+    if app.state.build_uri is None:
+        app.state.build_uri = build_uri
+    elif app.state.build_uri != build_uri:
+        raise ValueError(f"Requested agent info with build_uri {build_uri}, but the agents in this service were already registered with build_uri {app.state.build_uri}. All agents in a service must share one build uri.")
 
-    # Read the JSON file
-    with open(file_path, "r", encoding="utf-8") as f:
-        try:
-            content = f.read()
-            mounts[absolute_path] = content
-        except json.JSONDecodeError as e:
-            print(f"Error reading {file_path}: {e}")
-
-def write_agent_info(service_base: str, agent_suffix_or_subcomponent:str = ""):
-    agent_config_uri = ensure_config_uri()
+    agent_config_uri = ensure_config_uri(build_uri)
 
     agent_uri = ensure_agent_uri(agent_config_uri, service_base, agent_suffix_or_subcomponent)
 

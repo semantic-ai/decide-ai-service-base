@@ -178,9 +178,32 @@ ONTOLOGY_CLASSES = {
 
 BASE_AGENT_URI = os.getenv("BASE_AGENT_URI", "http://lblod.data.gift/id/components/")
 BASE_CONFIG_URI = os.getenv("BASE_CONFIG_URI", "http://lblod.data.gift/id/configurations/")
-COMPOSE_FILE = os.getenv("COMPOSE_FILE", "docker-compose.yaml")
-COMPOSE_SERVICE = os.getenv("COMPOSE_SERVICE", "ai")
-IGNORE_MOUNT_REGEX = os.getenv("IGNORE_MOUNT_REGEX", "^(/data)|(/app)")
+
+
+def get_config_env_vars() -> list[str]:
+    """
+    Names of the environment variables that are stored as the agent's config.
+
+    Configured with the comma-separated `CONFIG_ENV_VARS` environment variable,
+    e.g. `CONFIG_ENV_VARS=MODEL_NAME,CONFIDENCE_THRESHOLD`. Names are trimmed and
+    empty entries are skipped.
+    """
+    return [name.strip() for name in os.getenv("CONFIG_ENV_VARS", "").split(",") if name.strip()]
+
+
+CONFIG_DIR = "/config"
+
+
+def get_config_paths() -> list[str]:
+    """
+    Paths of the files in the `/config` directory that are stored as the agent's config,
+    relative to `/config`.
+
+    Configured with the comma-separated `CONFIG_PATHS` environment variable,
+    e.g. `CONFIG_PATHS=example/a.json,example/b.json`. Paths are trimmed and empty
+    entries are skipped.
+    """
+    return [path.strip() for path in os.getenv("CONFIG_PATHS", "").split(",") if path.strip()]
 
 
 # ==============================================================================
