@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -15,9 +16,9 @@ from fastapi import FastAPI
 from helpers import log, logger, query, update
 
 from .sparql_config import (BASE_AGENT_URI, BASE_CONFIG_URI, CONFIG_DIR,
-                            GRAPHS, JOB_STATUSES, get_config_env_vars,
-                            get_config_paths, get_prefixes_for_query,
-                            prefixed_log)
+                            ENVIRONMENT_CONFIG_PATH, GRAPHS, JOB_STATUSES,
+                            get_config_env_vars, get_config_paths,
+                            get_prefixes_for_query, prefixed_log)
 from .task import Task
 
 app: FastAPI = getattr(builtins, "app", FastAPI())
@@ -25,7 +26,6 @@ app: FastAPI = getattr(builtins, "app", FastAPI())
 # should be fine as you should register agent_uris during startup
 app.state.agent_uris = {}
 app.state.config_uri = None
-app.state.build_uri = None
     
 def wait_for_triplestore():
     triplestore_live = False
@@ -200,12 +200,12 @@ def get_agent_uri(agent_suffix:str = ""):
         raise ValueError("Requested agent uri, but the agent was not registered. Call write_agent_info at startup.")
     return agent_uri
 
-def ensure_config_uri(build_uri: str):
+def ensure_config_uri():
     if app.state.config_uri:
         return app.state.config_uri
 
     config = fetch_config()
-    hashed_config = get_config_hash(build_uri, config)
+    hashed_config = get_config_hash(config)
 
     existing_config_uri = get_existing_config_uri(hashed_config)
 
@@ -216,17 +216,16 @@ def ensure_config_uri(build_uri: str):
     config_id = str(uuid.uuid4())
     config_uri = BASE_CONFIG_URI + config_id
 
-    store_config_uri(config_uri, config_id, config, hashed_config, build_uri)
+    store_config_uri(config_uri, config_id, config, hashed_config)
         
     app.state.config_uri = config_uri
     return config_uri
 
-def get_config_hash(build_uri: str, config: dict[str, str]) -> str:
+def get_config_hash(config: dict[str, str]) -> str:
     """
-    Hash the config together with the build it belongs to, so identical config
-    in different builds results in a separate AgentConfig.
+    Hash the config, so identical config is stored once and reused.
     """
-    identity = json.dumps({"build": build_uri, "config": config}, sort_keys=True, indent=2)
+    identity = json.dumps({"config": config}, sort_keys=True, indent=2)
     return hashlib.sha256(identity.encode()).hexdigest()
 
 def get_existing_config_uri(hashed_config):
@@ -245,7 +244,7 @@ def get_existing_config_uri(hashed_config):
     res = query(q, sudo=True)
     return res["results"]["bindings"][0]["agent_config"]["value"] if res["results"]["bindings"] else None
 
-def store_config_uri(config_uri, config_id, config, hashed_config, build_uri):
+def store_config_uri(config_uri, config_id, config, hashed_config):
     q = Template(
         get_prefixes_for_query("ext", "mu") +
         """
@@ -253,8 +252,7 @@ def store_config_uri(config_uri, config_id, config, hashed_config, build_uri):
             GRAPH $graph {
                 $configuration_uri a ext:AgentConfig ;
                         mu:uuid $config_id ;
-                        ext:configHash $config_hash ;
-                        ext:hasBuild $build_uri .
+                        ext:configHash $config_hash .
             }
         }
         """
@@ -263,7 +261,6 @@ def store_config_uri(config_uri, config_id, config, hashed_config, build_uri):
         configuration_uri=sparql_escape_uri(config_uri),
         config_id=sparql_escape_string(config_id),
         config_hash=sparql_escape_string(hashed_config),
-        build_uri=sparql_escape_uri(build_uri),
     )
 
     for key,value in config.items():
@@ -304,30 +301,44 @@ def store_config_part(config_uri, config_text, path):
 def fetch_config() -> dict[str, str]:
     """
     Collect the config of this service, mapping configPath to configText:
-    - the whitelisted environment variables (`CONFIG_ENV_VARS`), keyed by variable name
-    - the whitelisted files in `/config` (`CONFIG_PATHS`), keyed by their `/config` path
+    - the whitelisted environment variables (`CONFIG_ENV_VARS`), as a single part
+      with path `ENVIRONMENT` holding them in .env format (one `NAME=value` per line)
+    - the whitelisted paths in `/config` (`CONFIG_PATHS`), read recursively, so a
+      whitelisted folder stores all files below it. Files are keyed by their absolute
+      path, as it appears inside the container, independent of the host it is mounted from.
     """
-    config = {name: os.environ[name] for name in get_config_env_vars() if name in os.environ}
+    config = {}
+
+    env_vars = {name: os.environ[name] for name in get_config_env_vars() if name in os.environ}
+    if env_vars:
+        config[ENVIRONMENT_CONFIG_PATH] = format_env_file(env_vars)
 
     for config_path in get_config_paths():
-        file_path = Path(CONFIG_DIR) / config_path
-        with open(file_path, "r", encoding="utf-8") as f:
-            config[str(file_path)] = f.read()
+        path = Path(CONFIG_DIR) / config_path
+        file_paths = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+        for file_path in file_paths:
+            with open(file_path, "r", encoding="utf-8") as f:
+                config[str(file_path)] = f.read()
 
     return config
 
-def write_agent_info(service_base: str, agent_suffix_or_subcomponent:str = "", build_uri: str = ""):
-    # no config uri without a build uri, that call would duplicate a config written for another build
-    if not build_uri:
-        raise ValueError("Requested agent info, but no build_uri was given. A build uri is necessary to track the version of the ai component used.")
+def format_env_file(env_vars: dict[str, str]) -> str:
+    """
+    Render environment variables as the contents of a .env file: one `NAME=value`
+    per line, in the given order. Values are quoted when they contain characters
+    that a .env parser would otherwise treat specially, so they round-trip intact.
+    """
+    lines = []
+    for name, value in env_vars.items():
+        if value == "" or re.search(r"""[\s#'"`\\]""", value):
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'{name}="{escaped}"')
+        else:
+            lines.append(f"{name}={value}")
+    return "\n".join(lines) + "\n"
 
-    # the config is shared for the whole service run, so all agents must belong to the same build
-    if app.state.build_uri is None:
-        app.state.build_uri = build_uri
-    elif app.state.build_uri != build_uri:
-        raise ValueError(f"Requested agent info with build_uri {build_uri}, but the agents in this service were already registered with build_uri {app.state.build_uri}. All agents in a service must share one build uri.")
-
-    agent_config_uri = ensure_config_uri(build_uri)
+def write_agent_info(service_base: str, agent_suffix_or_subcomponent:str = ""):
+    agent_config_uri = ensure_config_uri()
 
     agent_uri = ensure_agent_uri(agent_config_uri, service_base, agent_suffix_or_subcomponent)
 

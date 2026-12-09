@@ -193,6 +193,9 @@ def get_config_env_vars() -> list[str]:
 
 CONFIG_DIR = "/config"
 
+# configPath of the single config part that holds the whitelisted environment variables
+ENVIRONMENT_CONFIG_PATH = "ENVIRONMENT"
+
 
 def get_config_paths() -> list[str]:
     """

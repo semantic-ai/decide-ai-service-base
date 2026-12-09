@@ -4,6 +4,7 @@ The config is now built from a whitelist of environment variables (`CONFIG_ENV_V
 and linked to a build uri passed to ``write_agent_info``. The mu-python ``helpers``
 runtime (SPARQL ``query``/``update``) is stubbed so no triplestore is needed.
 """
+import io
 import sys
 import types
 from unittest.mock import MagicMock
@@ -41,7 +42,6 @@ def _no_agent_result(*_args, **_kwargs):
 def reset_state(monkeypatch):
     util.app.state.agent_uris = {}
     util.app.state.config_uri = None
-    util.app.state.build_uri = None
     _helpers.query.reset_mock()
     _helpers.update.reset_mock()
     # default triplestore response: nothing found, no existing agent uri is bound
@@ -60,19 +60,67 @@ def test_get_config_env_vars_defaults_to_empty(monkeypatch):
     assert get_config_env_vars() == []
 
 
-def test_fetch_config_only_returns_whitelisted_env_vars(monkeypatch):
+def test_fetch_config_bundles_whitelisted_env_vars_in_one_part(monkeypatch):
     monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME, THRESHOLD")
     monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
     monkeypatch.setenv("THRESHOLD", "0.9")
 
-    assert util.fetch_config() == {"MODEL_NAME": "mistral-medium-3.5", "THRESHOLD": "0.9"}
+    # one part holding all env vars as .env contents, no part per variable
+    assert util.fetch_config() == {
+        "ENVIRONMENT": "MODEL_NAME=mistral-medium-3.5\nTHRESHOLD=0.9\n"
+    }
 
 
 def test_fetch_config_skips_env_vars_that_are_not_set(monkeypatch):
     monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME,THRESHOLD")
     monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
 
-    assert util.fetch_config() == {"MODEL_NAME": "mistral-medium-3.5"}
+    assert util.fetch_config() == {"ENVIRONMENT": "MODEL_NAME=mistral-medium-3.5\n"}
+
+
+def test_fetch_config_has_no_environment_part_without_env_vars(monkeypatch):
+    assert util.fetch_config() == {}
+
+
+def test_format_env_file_quotes_values_that_need_it():
+    assert util.format_env_file({
+        "PLAIN": "simple",
+        "EMPTY": "",
+        "SPACED": "two words",
+        "QUOTED": 'a "b"',
+        "DOLLAR": "$VAR",
+        "HASH": "x#y",
+        "BACKSLASH": "a\\b",
+    }) == (
+        "PLAIN=simple\n"
+        'EMPTY=""\n'
+        'SPACED="two words"\n'
+        'QUOTED="a \\"b\\""\n'
+        "DOLLAR=$VAR\n"  # no escape: a .env parser keeps the backslash of \$
+        'HASH="x#y"\n'
+        'BACKSLASH="a\\\\b"\n'
+    )
+
+
+def test_format_env_file_round_trips_through_a_dotenv_parser():
+    dotenv = pytest.importorskip("dotenv", reason="python-dotenv is needed to verify the .env format")
+    values = {
+        "PLAIN": "simple",
+        "EMPTY": "",
+        "SPACED": "two words",
+        "QUOTED": 'a "b"',
+        "DOLLAR": "$VAR",
+        "HASH": "x#y",
+        "BACKSLASH": "a\\b",
+        "NEWLINE": "line1\nline2",
+        "URL": "http://mu.semte.ch/graphs/harvesting",
+        "EQUALS": "a=b",
+        "TAB": "a\tb",
+    }
+
+    rendered = util.format_env_file(values)
+
+    assert dotenv.dotenv_values(stream=io.StringIO(rendered)) == values
 
 
 def test_get_config_paths_parses_and_trims_list(monkeypatch):
@@ -86,17 +134,23 @@ def test_get_config_paths_defaults_to_empty(monkeypatch):
 
 @pytest.fixture
 def config_dir(monkeypatch, tmp_path):
-    """Point CONFIG_DIR at a tmp directory holding example/a.json and example/b.json."""
-    (tmp_path / "example").mkdir()
-    (tmp_path / "example" / "a.json").write_text('{ "foo": 1 }')
-    (tmp_path / "example" / "b.json").write_text('{ "bar": 12 }')
-    monkeypatch.setattr(util, "CONFIG_DIR", tmp_path)
-    return tmp_path
+    """Point CONFIG_DIR at a tmp copy of the container's /config (example/a.json, example/b.json).
+
+    Files are keyed by their path inside the container, i.e. with the mount point in
+    front, so the fixture keeps the config under a directory named "config".
+    """
+    mount = tmp_path / "config"
+    (mount / "example").mkdir(parents=True)
+    (mount / "example" / "a.json").write_text('{ "foo": 1 }')
+    (mount / "example" / "b.json").write_text('{ "bar": 12 }')
+    monkeypatch.setattr(util, "CONFIG_DIR", mount)
+    return mount
 
 
 def test_fetch_config_reads_whitelisted_config_files(config_dir, monkeypatch):
     monkeypatch.setenv("CONFIG_PATHS", "example/b.json")
 
+    # keyed by the path inside /config, including the mount point
     assert util.fetch_config() == {f"{config_dir}/example/b.json": '{ "bar": 12 }'}
 
 
@@ -106,16 +160,37 @@ def test_fetch_config_combines_env_vars_and_config_files(config_dir, monkeypatch
     monkeypatch.setenv("CONFIG_PATHS", "example/a.json,example/b.json")
 
     assert util.fetch_config() == {
-        "MODEL_NAME": "mistral-medium-3.5",
+        "ENVIRONMENT": "MODEL_NAME=mistral-medium-3.5\n",
         f"{config_dir}/example/a.json": '{ "foo": 1 }',
         f"{config_dir}/example/b.json": '{ "bar": 12 }',
     }
 
 
+def test_fetch_config_reads_whitelisted_folder_recursively(config_dir, monkeypatch):
+    (config_dir / "example" / "nested").mkdir()
+    (config_dir / "example" / "nested" / "c.json").write_text('{ "baz": 3 }')
+    monkeypatch.setenv("CONFIG_PATHS", "example")
+
+    assert util.fetch_config() == {
+        f"{config_dir}/example/a.json": '{ "foo": 1 }',
+        f"{config_dir}/example/b.json": '{ "bar": 12 }',
+        f"{config_dir}/example/nested/c.json": '{ "baz": 3 }',
+    }
+
+
+def test_fetch_config_keys_files_by_container_path(config_dir, monkeypatch):
+    """The key must include the mount point, so the same mount hashes the same on any host."""
+    monkeypatch.setenv("CONFIG_PATHS", "example/b.json")
+
+    (key,) = util.fetch_config().keys()
+    assert key == f"{config_dir}/example/b.json"
+    assert key.endswith("/config/example/b.json")
+
+
 def test_write_agent_info_stores_config_files(config_dir, monkeypatch):
     monkeypatch.setenv("CONFIG_PATHS", "example/b.json")
 
-    util.write_agent_info("http://example.org/components/x/v1", build_uri="http://example.org/builds/abc123")
+    util.write_agent_info("http://example.org/components/x/v1")
 
     statements = "\n".join(call.args[0] for call in _helpers.update.call_args_list)
     assert "ext:configPath " + _escape_helpers.sparql_escape_string(f"{config_dir}/example/b.json") in statements
@@ -126,58 +201,59 @@ def test_write_agent_info_stores_config_files(config_dir, monkeypatch):
     assert "docker-compose.yml:service" not in statements
 
 
-def test_write_agent_info_requires_build_uri():
-    with pytest.raises(ValueError, match="build_uri"):
-        util.write_agent_info("http://example.org/components/x/v1")
-
-
-def test_write_agent_info_allows_multiple_agents_for_same_build(monkeypatch):
+def test_write_agent_info_registers_multiple_agents(monkeypatch):
     monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME")
     monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
-    build_uri = "http://example.org/builds/abc123"
 
-    util.write_agent_info("http://example.org/components/x/v1", build_uri=build_uri)
-    util.write_agent_info("http://example.org/components/y/v1", build_uri=build_uri)
+    util.write_agent_info("http://example.org/components/x/v1")
+    util.write_agent_info("http://example.org/components/y/v1")
 
-    assert util.app.state.build_uri == build_uri
     written = "\n".join(call.args[0] for call in _helpers.update.call_args_list)
     assert "<http://example.org/components/x/v1>" in written
     assert "<http://example.org/components/y/v1>" in written
+    # both agents share the one config written for this service run
+    assert util.app.state.config_uri is not None
 
 
-def test_write_agent_info_fails_on_different_build_uri(monkeypatch):
+def test_write_agent_info_stores_env_config(monkeypatch):
     monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME")
     monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
 
-    util.write_agent_info("http://example.org/components/x/v1", build_uri="http://example.org/builds/abc123")
-
-    with pytest.raises(ValueError, match="one build uri"):
-        util.write_agent_info("http://example.org/components/y/v1", build_uri="http://example.org/builds/def456")
-    # the rejected call did not write anything
-    written = "\n".join(call.args[0] for call in _helpers.update.call_args_list)
-    assert "components/y/v1" not in written
-
-
-def test_write_agent_info_stores_env_config_and_build_uri(monkeypatch):
-    monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME")
-    monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
-    build_uri = "http://example.org/builds/abc123"
-
-    util.write_agent_info("http://example.org/components/x/v1", build_uri=build_uri)
+    util.write_agent_info("http://example.org/components/x/v1")
 
     statements = "\n".join(call.args[0] for call in _helpers.update.call_args_list)
 
-    # the config records both its content hash and the build it was seen in
+    # the config records its content hash; no build is stored, the agent's
+    # prov:specializationOf already identifies the tagged service
     assert "ext:configHash " in statements
-    assert "ext:hasBuild <http://example.org/builds/abc123>" in statements
-    # env vars are written as config parts under their variable name
-    assert "ext:configPath " + _escape_helpers.sparql_escape_string("MODEL_NAME") in statements
-    assert "mistral-medium-3.5" in statements
+    assert "ext:hasBuild" not in statements
+    # all env vars are written as a single part, keyed ENVIRONMENT, holding .env contents
+    assert "ext:configPath " + _escape_helpers.sparql_escape_string("ENVIRONMENT") in statements
+    assert "MODEL_NAME=mistral-medium-3.5" in statements
+    # no part is written per variable
+    assert "ext:configPath " + _escape_helpers.sparql_escape_string("MODEL_NAME") not in statements
     # the compose file is no longer included
     assert "docker-compose.yml:service" not in statements
 
 
-def test_config_hash_is_stable_for_identical_config(monkeypatch):
+def test_config_hash_is_stable_for_identical_config():
+    config = {"MODEL_NAME": "mistral-medium-3.5", "THRESHOLD": "0.9"}
+
+    assert util.get_config_hash(config) == util.get_config_hash(dict(config))
+
+
+def test_config_hash_changes_with_config():
+    assert util.get_config_hash({"MODEL_NAME": "a"}) != util.get_config_hash({"MODEL_NAME": "b"})
+
+
+def test_config_hash_ignores_config_order():
+    assert (
+        util.get_config_hash({"A": "1", "B": "2"})
+        == util.get_config_hash({"B": "2", "A": "1"})
+    )
+
+
+def test_config_hash_is_stable_across_restarts(monkeypatch):
     monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME,THRESHOLD")
     monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
     monkeypatch.setenv("THRESHOLD", "0.9")
@@ -186,52 +262,35 @@ def test_config_hash_is_stable_for_identical_config(monkeypatch):
         statements = "\n".join(call.args[0] for call in _helpers.update.call_args_list)
         return next(line for line in statements.splitlines() if "ext:configHash" in line)
 
-    util.write_agent_info("http://example.org/components/x/v1", build_uri="http://example.org/builds/abc123")
+    util.write_agent_info("http://example.org/components/x/v1")
     first = written_hash()
 
     # a second service start with the same config must look up the same hash
     util.app.state.config_uri = None
     util.app.state.agent_uris = {}
     _helpers.update.reset_mock()
-    util.write_agent_info("http://example.org/components/x/v1", build_uri="http://example.org/builds/abc123")
+    util.write_agent_info("http://example.org/components/x/v1")
 
     assert written_hash() == first
 
 
-def test_config_hash_includes_build_uri(monkeypatch):
-    monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME")
-    monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
-    config = util.fetch_config()
-
-    hash_a = util.get_config_hash("http://example.org/builds/abc123", config)
-    hash_b = util.get_config_hash("http://example.org/builds/def456", config)
-
-    # identical config in another build gets its own identity
-    assert hash_a != hash_b
-    # and the same build and config always hashes the same
-    assert hash_a == util.get_config_hash("http://example.org/builds/abc123", config)
-
-
-def test_write_agent_info_stores_new_config_for_same_content_in_new_build(monkeypatch):
+def test_same_config_reuses_config_across_builds(monkeypatch):
+    """The build is not part of the config identity: the agent's specialization identifies it."""
     monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME")
     monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
 
-    util.write_agent_info("http://example.org/components/x/v1", build_uri="http://example.org/builds/abc123")
+    util.write_agent_info("http://example.org/components/x/v1")
     first_lookup = _helpers.query.call_args_list[0].args[0]
 
-    # simulate a restart in another build, nothing exists for that hash yet
+    # simulate a restart in another build with unchanged config
     util.app.state.config_uri = None
     util.app.state.agent_uris = {}
-    util.app.state.build_uri = None
     _helpers.update.reset_mock()
-    util.write_agent_info("http://example.org/components/x/v1", build_uri="http://example.org/builds/def456")
+    util.write_agent_info("http://example.org/components/x/v1")
 
-    # the lookup is by a different hash, so a new config is written
+    # the lookup is by the same hash, so the existing config is reused
     second_lookup = _helpers.query.call_args_list[-2].args[0]
-    assert first_lookup != second_lookup
-    written = "\n".join(call.args[0] for call in _helpers.update.call_args_list)
-    assert "ext:AgentConfig" in written
-    assert "ext:hasBuild <http://example.org/builds/def456>" in written
+    assert first_lookup == second_lookup
 
 
 def test_write_agent_info_reuses_existing_config_for_same_hash(monkeypatch):
@@ -243,12 +302,11 @@ def test_write_agent_info_reuses_existing_config_for_same_hash(monkeypatch):
         _no_agent_result(),
     ]
 
-    util.write_agent_info("http://example.org/components/x/v1", build_uri="http://example.org/builds/abc123")
+    util.write_agent_info("http://example.org/components/x/v1")
 
     lookup = _helpers.query.call_args_list[0].args[0]
     assert "ext:configHash" in lookup
-    assert "hasBuild" not in lookup
-    # no new config or config parts are written when one exists for this content and build
+    # no new config or config parts are written when one exists for this content
     written = "\n".join(call.args[0] for call in _helpers.update.call_args_list)
     assert "ext:AgentConfig" not in written
     assert "ext:ConfigPart" not in written

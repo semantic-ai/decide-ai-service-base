@@ -21,26 +21,28 @@ This package automatically tracks the version of the AI agent, as well as the co
 
 - `BASE_AGENT_URI`: the base URI to create agent uris from by appending a uuid, defaults to `"http://lblod.data.gift/id/components/"`
 - `BASE_CONFIG_URI`: the base URI to create agent configurations from, defaults to `"http://lblod.data.gift/id/configurations/"`
-- `CONFIG_ENV_VARS`: a comma-separated list of environment variable names whose values make up this service's configuration, e.g. `"MODEL_NAME,CONFIDENCE_THRESHOLD"`. Only these variables are stored; names that are not set are skipped. Defaults to an empty list.
-- `CONFIG_PATHS`: a comma-separated list of file paths in the `/config` directory that make up this service's configuration, relative to `/config`, e.g. `"example/a.json,example/b.json"`. Only these files are stored. Defaults to an empty list.
+- `CONFIG_ENV_VARS`: a comma-separated list of environment variable names whose values make up this service's configuration, e.g. `"MODEL_NAME,CONFIDENCE_THRESHOLD"`. Only these variables are stored; names that are not set are skipped. They are stored as a single config part with path `ENVIRONMENT`, holding them in `.env` format (one `NAME=value` per line). Defaults to an empty list.
+- `CONFIG_PATHS`: a comma-separated list of paths in the `/config` directory that make up this service's configuration, relative to `/config`, e.g. `"config.json,shapes/notulen-shape.ttl"`. A path may point to a file or to a folder, in which case all files below it are stored. Files are keyed by their path inside the container (e.g. `/config/config.json`), so the same mount hashes the same regardless of the host it is mounted from. Defaults to an empty list.
 
-At service startup, services are required to register all their agent uris, passing the uri of their current build, by running:
+At service startup, services are required to register all their agent uris by running:
 
 ```python
-  write_agent_info("http://lblod.data.gift/id/components/named-entity-linking/v1.0.0", build_uri="http://lblod.data.gift/id/builds/<build-id>")
+  write_agent_info("http://lblod.data.gift/id/components/named-entity-linking/v1.0.0")
   # or in case there are multiple agents in this single service:
-  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "http://lblod.data.gift/id/components/entity-extraction/v1.0.0", build_uri="http://lblod.data.gift/id/builds/<build-id>")
-  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "http://lblod.data.gift/id/components/segmentation/v1.0.0", build_uri="http://lblod.data.gift/id/builds/<build-id>")
-  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "http://lblod.data.gift/id/components/translation/v1.0.0", build_uri="http://lblod.data.gift/id/builds/<build-id>")
+  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "http://lblod.data.gift/id/components/entity-extraction/v1.0.0")
+  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "http://lblod.data.gift/id/components/segmentation/v1.0.0")
+  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "http://lblod.data.gift/id/components/translation/v1.0.0")
   # or if your sub-component uri can be appended to the main uri:
-  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "ner_extractor", build_uri="http://lblod.data.gift/id/builds/<build-id>")
-  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "segmenter", build_uri="http://lblod.data.gift/id/builds/<build-id>")
-  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "translator", build_uri="http://lblod.data.gift/id/builds/<build-id>")
+  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "ner_extractor")
+  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "segmenter")
+  write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "translator")
 ```
 
-This will compute the config from the environment variables listed in `CONFIG_ENV_VARS` and the files listed in `CONFIG_PATHS` (read from `/config`). It hashes the config together with the `build_uri` and SHA-256 hashes them. If a config with that hash already exists, it is reused, else a new config is written and new versioned agent URIs are linked to that config. As the config is mounted into the container it can change independently of the build, so the hash — not the build uri alone — decides whether a new config is stored. Including the build uri in the hash means identical config in a different build is still stored as a separate config.
+This will compute the config from the environment variables listed in `CONFIG_ENV_VARS` and the files listed in `CONFIG_PATHS` (read from `/config`), and SHA-256 hash it. If a config with that hash already exists, it is reused, else a new config is written and new versioned agent URIs are linked to that config.
 
-Because the config is global for the process, the first call fixes the config for the whole service run. All calls in a single service must pass the same `build_uri`; `write_agent_info` raises a `ValueError` if a later call passes a different one.
+The build the service runs is identified by the versioned component uri the agents point at with `prov:specializationOf`, so it does not have to be passed in. The config is hashed on its content alone: identical config in a new build reuses the existing config, as the build is already visible on the agent.
+
+Because the config is global for the process, the first call fixes the config for the whole service run, and all agents in a service share that one config.
 
 Once the agents are registered, services can simply call:
 
@@ -64,8 +66,7 @@ INSERT DATA {
     GRAPH <http://mu.semte.ch/graphs/harvesting> {
         <http://lblod.data.gift/id/configurations/81e5ad8d-471a-4e56-a506-da6f93852e92> a ext:AgentConfig ;
                 mu:uuid """81e5ad8d-471a-4e56-a506-da6f93852e92""" ;
-                ext:configHash """6bd0cf0b3bd176b7d32ae29ff21038ebbca1d9944f27514ffdf8ddd9b4584a89""" ;
-                ext:hasBuild <http://lblod.data.gift/id/builds/6bd0cf0b-3bd1-76b7-d32a-e29ff21038eb> .
+                ext:configHash """6bd0cf0b3bd176b7d32ae29ff21038ebbca1d9944f27514ffdf8ddd9b4584a89""" .
     }
 };
 
@@ -78,8 +79,10 @@ INSERT DATA {
         
         <http://lblod.data.gift/id/configurations/part/99dfa4f4-b503-48c8-9bda-b0eff72364c1> a ext:ConfigPart ;
                   mu:uuid """99dfa4f4-b503-48c8-9bda-b0eff72364c1""" ;
-                  ext:configPath """MODEL_NAME""" ;
-                  ext:configText """mistral-medium-3.5""" .
+                  ext:configPath """ENVIRONMENT""" ;
+                  ext:configText """MODEL_NAME=mistral-medium-3.5
+CONFIDENCE_THRESHOLD=0.9
+""" .
     }
 };
 
