@@ -5,6 +5,7 @@ and linked to a build uri passed to ``write_agent_info``. The mu-python ``helper
 runtime (SPARQL ``query``/``update``) is stubbed so no triplestore is needed.
 """
 import io
+import os
 import sys
 import types
 from unittest.mock import MagicMock
@@ -124,31 +125,52 @@ def test_format_env_file_round_trips_through_a_dotenv_parser():
 
 
 def test_get_config_paths_parses_and_trims_list(monkeypatch):
-    monkeypatch.setenv("CONFIG_PATHS", " example/a.json, ,example/b.json ")
-    assert get_config_paths() == ["example/a.json", "example/b.json"]
+    monkeypatch.setenv("CONFIG_PATHS", " /config/a.json, ,/config/b.json ")
+    assert get_config_paths() == ["/config/a.json", "/config/b.json"]
 
 
 def test_get_config_paths_defaults_to_empty(monkeypatch):
     assert get_config_paths() == []
 
 
-@pytest.fixture
-def config_dir(monkeypatch, tmp_path):
-    """Point CONFIG_DIR at a tmp copy of the container's /config (example/a.json, example/b.json).
+@pytest.mark.parametrize("value", ["config.json", "./config.json", "/config/config.json,shapes/shape.ttl", "../config.json"])
+def test_get_config_paths_rejects_relative_paths(monkeypatch, value):
+    monkeypatch.setenv("CONFIG_PATHS", value)
 
-    Files are keyed by their path inside the container, i.e. with the mount point in
-    front, so the fixture keeps the config under a directory named "config".
+    with pytest.raises(ValueError, match="absolute"):
+        get_config_paths()
+
+
+def test_get_config_paths_mentions_the_offending_path(monkeypatch):
+    monkeypatch.setenv("CONFIG_PATHS", "/config/config.json,shapes/shape.ttl")
+
+    with pytest.raises(ValueError, match="shapes/shape.ttl"):
+        get_config_paths()
+
+
+def test_fetch_config_rejects_relative_paths(monkeypatch):
+    monkeypatch.setenv("CONFIG_PATHS", "config.json")
+
+    with pytest.raises(ValueError, match="absolute"):
+        util.fetch_config()
+
+
+@pytest.fixture
+def config_dir(tmp_path):
+    """A tmp stand-in for the container's /config (example/a.json, example/b.json).
+
+    `CONFIG_PATHS` holds absolute container paths, so tests point it at files under
+    this directory and expect the parts keyed by those same absolute paths.
     """
     mount = tmp_path / "config"
     (mount / "example").mkdir(parents=True)
     (mount / "example" / "a.json").write_text('{ "foo": 1 }')
     (mount / "example" / "b.json").write_text('{ "bar": 12 }')
-    monkeypatch.setattr(util, "CONFIG_DIR", mount)
     return mount
 
 
 def test_fetch_config_reads_whitelisted_config_files(config_dir, monkeypatch):
-    monkeypatch.setenv("CONFIG_PATHS", "example/b.json")
+    monkeypatch.setenv("CONFIG_PATHS", f"{config_dir}/example/b.json")
 
     # keyed by the path inside /config, including the mount point
     assert util.fetch_config() == {f"{config_dir}/example/b.json": '{ "bar": 12 }'}
@@ -157,7 +179,7 @@ def test_fetch_config_reads_whitelisted_config_files(config_dir, monkeypatch):
 def test_fetch_config_combines_env_vars_and_config_files(config_dir, monkeypatch):
     monkeypatch.setenv("CONFIG_ENV_VARS", "MODEL_NAME")
     monkeypatch.setenv("MODEL_NAME", "mistral-medium-3.5")
-    monkeypatch.setenv("CONFIG_PATHS", "example/a.json,example/b.json")
+    monkeypatch.setenv("CONFIG_PATHS", f"{config_dir}/example/a.json,{config_dir}/example/b.json")
 
     assert util.fetch_config() == {
         "ENVIRONMENT": "MODEL_NAME=mistral-medium-3.5\n",
@@ -169,7 +191,7 @@ def test_fetch_config_combines_env_vars_and_config_files(config_dir, monkeypatch
 def test_fetch_config_reads_whitelisted_folder_recursively(config_dir, monkeypatch):
     (config_dir / "example" / "nested").mkdir()
     (config_dir / "example" / "nested" / "c.json").write_text('{ "baz": 3 }')
-    monkeypatch.setenv("CONFIG_PATHS", "example")
+    monkeypatch.setenv("CONFIG_PATHS", f"{config_dir}/example")
 
     assert util.fetch_config() == {
         f"{config_dir}/example/a.json": '{ "foo": 1 }',
@@ -178,17 +200,17 @@ def test_fetch_config_reads_whitelisted_folder_recursively(config_dir, monkeypat
     }
 
 
-def test_fetch_config_keys_files_by_container_path(config_dir, monkeypatch):
-    """The key must include the mount point, so the same mount hashes the same on any host."""
-    monkeypatch.setenv("CONFIG_PATHS", "example/b.json")
+def test_fetch_config_keys_files_by_absolute_path(config_dir, monkeypatch):
+    """The key is the absolute path, so the same mount hashes the same on any host."""
+    monkeypatch.setenv("CONFIG_PATHS", f"{config_dir}/example/b.json")
 
     (key,) = util.fetch_config().keys()
     assert key == f"{config_dir}/example/b.json"
-    assert key.endswith("/config/example/b.json")
+    assert os.path.isabs(key)
 
 
 def test_write_agent_info_stores_config_files(config_dir, monkeypatch):
-    monkeypatch.setenv("CONFIG_PATHS", "example/b.json")
+    monkeypatch.setenv("CONFIG_PATHS", f"{config_dir}/example/b.json")
 
     util.write_agent_info("http://example.org/components/x/v1")
 

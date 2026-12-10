@@ -22,7 +22,7 @@ This package automatically tracks the version of the AI agent, as well as the co
 - `BASE_AGENT_URI`: the base URI to create agent uris from by appending a uuid, defaults to `"http://lblod.data.gift/id/components/"`
 - `BASE_CONFIG_URI`: the base URI to create agent configurations from, defaults to `"http://lblod.data.gift/id/configurations/"`
 - `CONFIG_ENV_VARS`: a comma-separated list of environment variable names whose values make up this service's configuration, e.g. `"MODEL_NAME,CONFIDENCE_THRESHOLD"`. Only these variables are stored; names that are not set are skipped. They are stored as a single config part with path `ENVIRONMENT`, holding them in `.env` format (one `NAME=value` per line). Defaults to an empty list.
-- `CONFIG_PATHS`: a comma-separated list of paths in the `/config` directory that make up this service's configuration, relative to `/config`, e.g. `"config.json,shapes/notulen-shape.ttl"`. A path may point to a file or to a folder, in which case all files below it are stored. Files are keyed by their path inside the container (e.g. `/config/config.json`), so the same mount hashes the same regardless of the host it is mounted from. Defaults to an empty list.
+- `CONFIG_PATHS`: a comma-separated list of absolute paths inside the container that make up this service's configuration, e.g. `"/config/config.json,/config/shapes/notulen-shape.ttl"`. Paths are absolute so they need not live under `/config`; relative paths are rejected with a `ValueError` at startup. A path may point to a file or to a folder, in which case all files below it are stored. Files are keyed by their absolute path (e.g. `/config/config.json`), so the same mount hashes the same regardless of the host it is mounted from. Defaults to an empty list.
 
 At service startup, services are required to register all their agent uris by running:
 
@@ -38,7 +38,7 @@ At service startup, services are required to register all their agent uris by ru
   write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "translator")
 ```
 
-This will compute the config from the environment variables listed in `CONFIG_ENV_VARS` and the files listed in `CONFIG_PATHS` (read from `/config`), and SHA-256 hash it. If a config with that hash already exists, it is reused, else a new config is written and new versioned agent URIs are linked to that config.
+This will compute the config from the environment variables listed in `CONFIG_ENV_VARS` and the files listed by their absolute paths in `CONFIG_PATHS`, and SHA-256 hash it. If a config with that hash already exists, it is reused, else a new config is written and new versioned agent URIs are linked to that config.
 
 The build the service runs is identified by the versioned component uri the agents point at with `prov:specializationOf`, so it does not have to be passed in. The config is hashed on its content alone: identical config in a new build reuses the existing config, as the build is already visible on the agent.
 

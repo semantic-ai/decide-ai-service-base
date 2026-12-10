@@ -15,7 +15,7 @@ from escape_helpers import sparql_escape_string, sparql_escape_uri
 from fastapi import FastAPI
 from helpers import log, logger, query, update
 
-from .sparql_config import (BASE_AGENT_URI, BASE_CONFIG_URI, CONFIG_DIR,
+from .sparql_config import (BASE_AGENT_URI, BASE_CONFIG_URI,
                             ENVIRONMENT_CONFIG_PATH, GRAPHS, JOB_STATUSES,
                             get_config_env_vars, get_config_paths,
                             get_prefixes_for_query, prefixed_log)
@@ -303,9 +303,9 @@ def fetch_config() -> dict[str, str]:
     Collect the config of this service, mapping configPath to configText:
     - the whitelisted environment variables (`CONFIG_ENV_VARS`), as a single part
       with path `ENVIRONMENT` holding them in .env format (one `NAME=value` per line)
-    - the whitelisted paths in `/config` (`CONFIG_PATHS`), read recursively, so a
-      whitelisted folder stores all files below it. Files are keyed by their absolute
-      path, as it appears inside the container, independent of the host it is mounted from.
+    - the whitelisted paths (`CONFIG_PATHS`), absolute inside the container, read
+      recursively, so a whitelisted folder stores all files below it. Files are keyed
+      by their absolute path, independent of the host they are mounted from.
     """
     config = {}
 
@@ -314,7 +314,7 @@ def fetch_config() -> dict[str, str]:
         config[ENVIRONMENT_CONFIG_PATH] = format_env_file(env_vars)
 
     for config_path in get_config_paths():
-        path = Path(CONFIG_DIR) / config_path
+        path = Path(config_path)
         file_paths = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
         for file_path in file_paths:
             with open(file_path, "r", encoding="utf-8") as f:
