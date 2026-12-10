@@ -178,9 +178,43 @@ ONTOLOGY_CLASSES = {
 
 BASE_AGENT_URI = os.getenv("BASE_AGENT_URI", "http://lblod.data.gift/id/components/")
 BASE_CONFIG_URI = os.getenv("BASE_CONFIG_URI", "http://lblod.data.gift/id/configurations/")
-COMPOSE_FILE = os.getenv("COMPOSE_FILE", "docker-compose.yaml")
-COMPOSE_SERVICE = os.getenv("COMPOSE_SERVICE", "ai")
-IGNORE_MOUNT_REGEX = os.getenv("IGNORE_MOUNT_REGEX", "^(/data)|(/app)")
+
+
+def get_config_env_vars() -> list[str]:
+    """
+    Names of the environment variables that are stored as the agent's config.
+
+    Configured with the comma-separated `CONFIG_ENV_VARS` environment variable,
+    e.g. `CONFIG_ENV_VARS=MODEL_NAME,CONFIDENCE_THRESHOLD`. Names are trimmed and
+    empty entries are skipped.
+    """
+    return [name.strip() for name in os.getenv("CONFIG_ENV_VARS", "").split(",") if name.strip()]
+
+
+# configPath of the single config part that holds the whitelisted environment variables
+ENVIRONMENT_CONFIG_PATH = "ENVIRONMENT"
+
+
+def get_config_paths() -> list[str]:
+    """
+    Paths of the files that are stored as the agent's config, absolute inside the
+    container, e.g. `/config/config.json`.
+
+    Configured with the comma-separated `CONFIG_PATHS` environment variable,
+    e.g. `CONFIG_PATHS=/config/config.json,/config/shapes/shape.ttl`. Paths are
+    trimmed and empty entries are skipped. Relative paths are rejected, as they
+    would silently resolve against the process working directory.
+    """
+    paths = [path.strip() for path in os.getenv("CONFIG_PATHS", "").split(",") if path.strip()]
+
+    relative = [path for path in paths if not os.path.isabs(path)]
+    if relative:
+        raise ValueError(
+            f"CONFIG_PATHS must contain absolute paths, got relative path(s): {', '.join(relative)}. "
+            f"Prefix them with the container path, e.g. /config/{relative[0].lstrip('./')}."
+        )
+
+    return paths
 
 
 # ==============================================================================
