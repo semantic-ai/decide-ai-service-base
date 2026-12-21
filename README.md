@@ -21,9 +21,8 @@ This package automatically tracks the version of the AI agent, as well as the co
 
 - `BASE_AGENT_URI`: the base URI to create agent uris from by appending a uuid, defaults to `"http://lblod.data.gift/id/components/"`
 - `BASE_CONFIG_URI`: the base URI to create agent configurations from, defaults to `"http://lblod.data.gift/id/configurations/"`
-- `COMPOSE_FILE`: the location where the docker compose file that specifies this service's configuration is mounted at. Defaults to `"docker-compose.yaml"`.
-- `COMPOSE_SERVICE`: the name of the service in that docker compose file, defaults to `"ai"`
-- `IGNORE_MOUNT_REGEX`: a regex that specifies which volumes of the service are to be ignored when comparing and storing the configuration, defaults to `"^(/data)|(/app)"`
+- `CONFIG_ENV_VARS`: a comma-separated list of environment variable names whose values make up this service's configuration, e.g. `"MODEL_NAME,CONFIDENCE_THRESHOLD"`. Only these variables are stored; names that are not set are skipped. They are stored as a single config part with path `ENVIRONMENT`, holding them in `.env` format (one `NAME=value` per line). Defaults to an empty list.
+- `CONFIG_PATHS`: a comma-separated list of absolute paths inside the container that make up this service's configuration, e.g. `"/config/config.json,/config/shapes/notulen-shape.ttl"`. Paths are absolute so they need not live under `/config`; relative paths are rejected with a `ValueError` at startup. A path may point to a file or to a folder, in which case all files below it are stored. Files are keyed by their absolute path (e.g. `/config/config.json`), so the same mount hashes the same regardless of the host it is mounted from. Defaults to an empty list.
 
 At service startup, services are required to register all their agent uris by running:
 
@@ -39,7 +38,11 @@ At service startup, services are required to register all their agent uris by ru
   write_agent_info("http://lblod.data.gift/id/components/named-entity-recognition/v1.0.0", "translator")
 ```
 
-This will compute the config based on the `COMPOSE_FILE` and the volumes of the service in that file. It concatenates the config and the volumes and SHA-256 hashes them. If a config with that hash already exists, it is reused, else a new config is written and new versioned agent URIs are linked to that config.
+This will compute the config from the environment variables listed in `CONFIG_ENV_VARS` and the files listed by their absolute paths in `CONFIG_PATHS`, and SHA-256 hash it. If a config with that hash already exists, it is reused, else a new config is written and new versioned agent URIs are linked to that config.
+
+The build the service runs is identified by the versioned component uri the agents point at with `prov:specializationOf`, so it does not have to be passed in. The config is hashed on its content alone: identical config in a new build reuses the existing config, as the build is already visible on the agent.
+
+Because the config is global for the process, the first call fixes the config for the whole service run, and all agents in a service share that one config.
 
 Once the agents are registered, services can simply call:
 
@@ -76,6 +79,22 @@ INSERT DATA {
         
         <http://lblod.data.gift/id/configurations/part/99dfa4f4-b503-48c8-9bda-b0eff72364c1> a ext:ConfigPart ;
                   mu:uuid """99dfa4f4-b503-48c8-9bda-b0eff72364c1""" ;
+                  ext:configPath """ENVIRONMENT""" ;
+                  ext:configText """MODEL_NAME=mistral-medium-3.5
+CONFIDENCE_THRESHOLD=0.9
+""" .
+    }
+};
+
+PREFIX mu: <http://mu.semte.ch/vocabularies/core/>
+PREFIX ext: <http://mu.semte.ch/vocabularies/ext/>
+ 
+INSERT DATA {
+    GRAPH <http://mu.semte.ch/graphs/harvesting> {
+        <http://lblod.data.gift/id/configurations/81e5ad8d-471a-4e56-a506-da6f93852e92> ext:hasConfigFile <http://lblod.data.gift/id/configurations/part/7c2b9a52-bd3f-4bd1-b6a5-29ba64b18c8e> .
+        
+        <http://lblod.data.gift/id/configurations/part/7c2b9a52-bd3f-4bd1-b6a5-29ba64b18c8e> a ext:ConfigPart ;
+                  mu:uuid """7c2b9a52-bd3f-4bd1-b6a5-29ba64b18c8e""" ;
                   ext:configPath """/config/example/b.json""" ;
                   ext:configText """{ \"bar\": 12 }
 """ .

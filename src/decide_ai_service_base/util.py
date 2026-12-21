@@ -11,14 +11,13 @@ from string import Template
 from threading import Lock
 from typing import Optional
 
-import yaml
 from escape_helpers import sparql_escape_string, sparql_escape_uri
 from fastapi import FastAPI
 from helpers import log, logger, query, update
 
-from .sparql_config import (BASE_AGENT_URI, BASE_CONFIG_URI, COMPOSE_FILE,
-                            COMPOSE_SERVICE, IGNORE_MOUNT_REGEX,
-                            GRAPHS, JOB_STATUSES,
+from .sparql_config import (BASE_AGENT_URI, BASE_CONFIG_URI,
+                            ENVIRONMENT_CONFIG_PATH, GRAPHS, JOB_STATUSES,
+                            get_config_env_vars, get_config_paths,
                             get_prefixes_for_query, prefixed_log)
 from .task import Task
 
@@ -206,11 +205,7 @@ def ensure_config_uri():
         return app.state.config_uri
 
     config = fetch_config()
-    config_as_string = json.dumps(config, sort_keys=True, indent=2)
-    sha256 = hashlib.sha256()
-    sha256.update(config_as_string.encode())
-    
-    hashed_config = sha256.hexdigest()
+    hashed_config = get_config_hash(config)
 
     existing_config_uri = get_existing_config_uri(hashed_config)
 
@@ -225,6 +220,13 @@ def ensure_config_uri():
         
     app.state.config_uri = config_uri
     return config_uri
+
+def get_config_hash(config: dict[str, str]) -> str:
+    """
+    Hash the config, so identical config is stored once and reused.
+    """
+    identity = json.dumps({"config": config}, sort_keys=True, indent=2)
+    return hashlib.sha256(identity.encode()).hexdigest()
 
 def get_existing_config_uri(hashed_config):
     q = Template(
@@ -261,15 +263,12 @@ def store_config_uri(config_uri, config_id, config, hashed_config):
         config_hash=sparql_escape_string(hashed_config),
     )
 
-    for key,value in config["config"].items():
+    for key,value in config.items():
         store_config_part(config_uri, value, key)
-    
-    compose = json.dumps(config["compose"], sort_keys=True, indent=2)
-    store_config_part(config_uri, compose,"docker-compose.yml:service")
 
     update(q, sudo=True)
 
-def store_config_part(config_uri, config, path):
+def store_config_part(config_uri, config_text, path):
     part_id = str(uuid.uuid4())
     part_uri = BASE_CONFIG_URI + "part/" + part_id;
 
@@ -294,52 +293,49 @@ def store_config_part(config_uri, config, path):
         part_id=sparql_escape_string(part_id),
         configuration_uri=sparql_escape_uri(config_uri),
         config_path=sparql_escape_string(path),
-        config_as_string=sparql_escape_string(config),
+        config_as_string=sparql_escape_string(config_text),
     )
 
     update(q, sudo=True)
 
-def fetch_config():
+def fetch_config() -> dict[str, str]:
     """
-    Recursively concatenate the COMPOSE_FILE with the files in the /config directory with their file paths.
+    Collect the config of this service, mapping configPath to configText:
+    - the whitelisted environment variables (`CONFIG_ENV_VARS`), as a single part
+      with path `ENVIRONMENT` holding them in .env format (one `NAME=value` per line)
+    - the whitelisted paths (`CONFIG_PATHS`), absolute inside the container, read
+      recursively, so a whitelisted folder stores all files below it. Files are keyed
+      by their absolute path, independent of the host they are mounted from.
     """
-    compose = {}
-    try:
-        with open(COMPOSE_FILE) as compose_file:
-            raw_compose = yaml.safe_load(compose_file)
-            compose = raw_compose["services"][COMPOSE_SERVICE]
-    except:
-        raise ValueError(f"Could not find valid compose file at {COMPOSE_FILE} with service {COMPOSE_SERVICE}. A compose file with a service is necessary to find the image version and configuration of the ai system used")
+    config = {}
 
-    mounts = {}
-    for volume in compose.get('volumes', []):
-        mount_point = volume.split(":")[1]
-        
-        if mount_point == COMPOSE_FILE or re.search(IGNORE_MOUNT_REGEX, mount_point):
-            # safety: ignore /app and /data 
-            # also ignore compose file, we only need the service part of it
-            continue
+    env_vars = {name: os.environ[name] for name in get_config_env_vars() if name in os.environ}
+    if env_vars:
+        config[ENVIRONMENT_CONFIG_PATH] = format_env_file(env_vars)
 
-        if Path(mount_point).is_file():
-            track_file_content(mounts, mount_point)
+    for config_path in get_config_paths():
+        path = Path(config_path)
+        file_paths = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+        for file_path in file_paths:
+            with open(file_path, "r", encoding="utf-8") as f:
+                config[str(file_path)] = f.read()
+
+    return config
+
+def format_env_file(env_vars: dict[str, str]) -> str:
+    """
+    Render environment variables as the contents of a .env file: one `NAME=value`
+    per line, in the given order. Values are quoted when they contain characters
+    that a .env parser would otherwise treat specially, so they round-trip intact.
+    """
+    lines = []
+    for name, value in env_vars.items():
+        if value == "" or re.search(r"""[\s#'"`\\]""", value):
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+            lines.append(f'{name}="{escaped}"')
         else:
-            for root, _, files in os.walk(mount_point):
-                for file in files:
-                    track_file_content(mounts, file, root)
-
-    return {"compose": compose, "config": mounts}
-
-def track_file_content(mounts, file, root="/"):
-    file_path = Path(root) / file
-    absolute_path = str(file_path)
-
-    # Read the JSON file
-    with open(file_path, "r", encoding="utf-8") as f:
-        try:
-            content = f.read()
-            mounts[absolute_path] = content
-        except json.JSONDecodeError as e:
-            print(f"Error reading {file_path}: {e}")
+            lines.append(f"{name}={value}")
+    return "\n".join(lines) + "\n"
 
 def write_agent_info(service_base: str, agent_suffix_or_subcomponent:str = ""):
     agent_config_uri = ensure_config_uri()
